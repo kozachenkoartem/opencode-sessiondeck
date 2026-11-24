@@ -119,7 +119,7 @@ class SessionDeckApp(App):
     @work(group="monitor", exclusive=True, exit_on_error=False)
     async def follow_sessions(self):
         try:
-            async for snapshot in self.monitor.watch():
+            async for snapshot in self.monitor.watch(self.workspace):
                 self.snapshot = snapshot
                 self.render_rows()
         except Exception:
@@ -148,7 +148,7 @@ class SessionDeckApp(App):
             if self.directory_key is None and self.group_by_directory:
                 table.add_columns(*(["Project", "Attention"] if narrow else ["Workspace", "Project directory", "Sessions", "Attention"]))
             else:
-                table.add_columns(*(["State · Session"] if narrow else ["Status", "Mode", "Session", "Directory", "Activity"]))
+                table.add_columns(*(["State · Session"] if narrow else ["Status", "Mode", "Update", "Session", "Directory", "Activity"]))
         self.row_projects, self.row_sessions = {}, {}
         if self.directory_key is None and self.group_by_directory:
             groups = {}
@@ -169,7 +169,8 @@ class SessionDeckApp(App):
                     continue
                 key = view.session.deck_id
                 self.row_sessions[key] = view
-                values = [plain(f"{view.status} · {view.title}")] if narrow else [view.status, view.mode, plain(view.title), short_path(view.session.registration.directory), age(view.last_activity)]
+                update = plain(view.session.status_message)
+                values = [plain(f"{view.status} · {view.title}")] if narrow else [view.status, view.mode, update, plain(view.title), short_path(view.session.registration.directory), age(view.last_activity)]
                 table.add_row(*(Text(v) for v in values), key=key)
             breadcrumb = (f"{self.directory_key[0]} / {short_path(self.directory_key[1])}" if self.directory_key is not None
                           else f"{self.workspace} / flat")
@@ -236,6 +237,8 @@ class SessionDeckApp(App):
 
     def action_workspace(self, workspace):
         self.workspace, self.directory_key = workspace, None
+        self.snapshot = DashboardSnapshot()
+        self.follow_sessions()
         self.render_rows()
 
     def action_back(self):

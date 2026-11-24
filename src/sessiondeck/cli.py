@@ -1,9 +1,11 @@
 import argparse
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 from dataclasses import asdict
+from pathlib import Path
 
 from . import __version__
 from .models import DeckError
@@ -29,6 +31,8 @@ def parser():
     prompt = v1.add_parser("prompt")
     prompt.add_argument("session_id")
     prompt.add_argument("--text", required=True)
+    status = v1.add_parser("status")
+    status.add_argument("--text", required=True)
     listing = v1.add_parser("list")
     listing.add_argument("--workspace", choices=["work", "personal", "all"], default="all")
     listing.add_argument("--directory")
@@ -74,6 +78,19 @@ def main():
             elif args.action == "prompt":
                 from .prompt import send_prompt
                 data = asyncio.run(send_prompt(registry, runtime, args.session_id, args.text))
+            elif args.action == "status":
+                pane_id = os.environ.get("TMUX_PANE")
+                socket_path = os.environ.get("TMUX", "").split(",")[0]
+                text = args.text.strip()
+                if not pane_id or not socket_path or len(text) > 160:
+                    raise DeckError("invalid_input", "Run inside a SessionDeck session and use at most 160 characters", 2)
+                socket_path = str(Path(socket_path).resolve())
+                session = next((item for item in registry.list()
+                                if item.binding.pane_id == pane_id and item.binding.socket_path == socket_path), None)
+                if session is None:
+                    raise DeckError("not_managed", "Current tmux pane is not managed by SessionDeck", 4)
+                registry.set_status_message(session.deck_id, text)
+                data = {"deck_id": session.deck_id, "status": text}
             else:
                 if args.action == "unregister":
                     registry.unregister(args.deck_id)

@@ -108,6 +108,7 @@ class ManagedSession:
     native_runner: bool = True
     restore_on_start: bool = True
     lifecycle_revision: int = 0
+    status_message: str = ""
 
 
 @dataclass(frozen=True)

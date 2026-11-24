@@ -16,8 +16,10 @@ class StaticMonitor:
         self.value = snapshot
         self.dirty = asyncio.Event()
         self.attached = []
+        self.watched_workspaces = []
 
-    async def watch(self):
+    async def watch(self, workspace="all"):
+        self.watched_workspaces.append(workspace)
         yield self.value
         await asyncio.Event().wait()
 
@@ -54,6 +56,18 @@ async def test_directory_navigation_and_small_terminal(monitor_setup):
         await pilot.press("escape", "2")
         assert app.directory_key is None and app.workspace == "personal"
         assert app.query_one(DataTable).row_count == 0
+
+
+async def test_workspace_switch_restarts_monitoring_for_selected_workspace(monitor_setup):
+    monitor, _, _ = monitor_setup
+    static = StaticMonitor(await monitor.refresh())
+    app = SessionDeckApp(monitor.registry, static, monitor.runtime)
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("2")
+        await pilot.pause()
+        assert static.watched_workspaces[:2] == ["work", "personal"]
 
 
 async def test_multiple_requests_and_plain_text(monitor_setup):
@@ -181,7 +195,7 @@ async def test_cleanup_only_archives_completed_in_current_workspace(monitor_setu
             self.request_registry_refresh()
             return len(deck_ids)
 
-        async def watch(self):
+        async def watch(self, workspace="all"):
             yield self.value
             while True:
                 await self.dirty.wait()

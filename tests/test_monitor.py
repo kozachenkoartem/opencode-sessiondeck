@@ -180,6 +180,26 @@ async def test_watch_publishes_healthy_changes_while_another_endpoint_blocks(mon
         await stream.aclose()
 
 
+async def test_watch_only_refreshes_requested_workspace(monitor_setup, tmp_path):
+    monitor, work_client, work = monitor_setup
+    reg, verified = binding(tmp_path, 2, workspace="personal")
+    personal = monitor.registry.register(reg, verified)
+    personal_client = FakeClient(SessionSnapshot(verified.conversation, "busy", (), (), 2000))
+    work_client.current = replace(work_client.current, execution="busy")
+    monitor.client_factory = lambda registration: work_client if registration.workspace == "work" else personal_client
+
+    stream = monitor.watch(workspace="work")
+    try:
+        async with asyncio.timeout(1):
+            while (snapshot := await anext(stream)).sessions.get(work.deck_id, None) is None or \
+                    snapshot.sessions[work.deck_id].status == "checking":
+                pass
+        assert set(snapshot.sessions) == {work.deck_id}
+        assert snapshot.sessions[work.deck_id].status == "working"
+    finally:
+        await stream.aclose()
+
+
 async def test_permission_uses_live_binding_after_endpoint_reuse(monitor_setup):
     from sessiondeck.models import VerifiedBinding
     monitor, client, old = monitor_setup

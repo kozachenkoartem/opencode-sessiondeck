@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 import time
 import re
 from collections.abc import AsyncIterator
@@ -51,7 +52,10 @@ class Monitor:
                 self.modes[session.deck_id] = mode
             title = current.conversation.title or title
             activity = current.conversation.updated_ms / 1000
-            await asyncio.to_thread(self.registry.cache, session.deck_id, title, activity)
+            try:
+                await asyncio.to_thread(self.registry.cache, session.deck_id, title, activity)
+            except sqlite3.Error:
+                pass
             if current.permissions:
                 status, detail = "needs approval", current.permissions[0].action
             elif current.questions:
@@ -110,11 +114,14 @@ class Monitor:
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF)
 
-    async def watch(self) -> AsyncIterator[DashboardSnapshot]:
+    async def watch(self, workspace: str = "all") -> AsyncIterator[DashboardSnapshot]:
         streams, workers = {}, {}
         stream_credentials = {}
         updates = asyncio.Queue()
-        values = dict(self.snapshot.sessions)
+        values = {
+            deck_id: view for deck_id, view in self.snapshot.sessions.items()
+            if workspace == "all" or view.session.registration.workspace == workspace
+        }
         mode_refreshes = set()
         queue_waiter = asyncio.create_task(updates.get())
         dirty_waiter = asyncio.create_task(self.dirty.wait())
@@ -138,7 +145,10 @@ class Monitor:
             while True:
                 now = time.monotonic()
                 if now >= next_scan:
-                    sessions = {s.deck_id: s for s in self.registry.list()}
+                    sessions = {
+                        session.deck_id: session for session in self.registry.list()
+                        if workspace == "all" or session.registration.workspace == workspace
+                    }
                     groups = {(s.registration.endpoint, s.api_directory): s.registration for s in sessions.values()}
                     cancelled = []
                     for key in list(streams):
@@ -151,7 +161,7 @@ class Monitor:
                     for key in list(workers):
                         session = sessions.get(key)
                         signature = (session.registration, session.api_directory, session.binding) if session else None
-                        if signature != workers[key][1]:
+                        if signature != workers[key][1] or workers[key][3].done():
                             cancelled.append(workers.pop(key)[3])
                             values.pop(key, None)
                     for session in sessions.values():
