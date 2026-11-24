@@ -50,6 +50,12 @@ def test_unified_detach_binding(runtime):
     assert "C-Space" in runtime.command("list-keys", "-T", "root").stdout
 
 
+def test_configures_terminal_input_for_kitty(runtime):
+    assert runtime.command("show-option", "-gqv", "extended-keys").stdout.strip() == "always"
+    assert runtime.command("show-option", "-gqv", "escape-time").stdout.strip() == "0"
+    assert "xterm-kitty:extkeys" in runtime.command("show-option", "-g", "terminal-features").stdout
+
+
 def test_missing_pane(runtime, tmp_path):
     pane = runtime.new_window(str(tmp_path), [sys.executable, "-c", "import time; time.sleep(300)"])
     runtime.command("kill-pane", "-t", pane.pane_id)

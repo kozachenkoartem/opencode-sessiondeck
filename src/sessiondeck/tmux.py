@@ -50,6 +50,10 @@ class TmuxRuntime:
                 self.command("set-option", "-s", "@sessiondeck_dashboard", pane)
             elif not self.option("@sessiondeck_generation"):
                 raise DeckError("unmanaged_runtime", "Existing tmux runtime is not owned by SessionDeck")
+            self.command("set-option", "-g", "extended-keys", "always")
+            self.command("set-option", "-g", "escape-time", "0")
+            if "xterm-kitty:extkeys" not in self.command("show-option", "-g", "terminal-features").stdout:
+                self.command("set-option", "-ag", "terminal-features", ",xterm-kitty:extkeys")
             dashboard = self.option("@sessiondeck_dashboard")
             panes = self.panes()
             if dashboard not in panes or panes[dashboard].dead:
