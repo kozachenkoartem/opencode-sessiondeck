@@ -52,7 +52,7 @@ def test_unified_detach_binding(runtime):
 
 def test_configures_terminal_input_for_kitty(runtime):
     assert runtime.command("show-option", "-gqv", "extended-keys").stdout.strip() == "always"
-    assert runtime.command("show-option", "-gqv", "escape-time").stdout.strip() == "0"
+    assert runtime.command("show-option", "-gqv", "escape-time").stdout.strip() == "10"
     assert "xterm-kitty:extkeys" in runtime.command("show-option", "-g", "terminal-features").stdout
 
 
