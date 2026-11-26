@@ -109,6 +109,9 @@ class ManagedSession:
     restore_on_start: bool = True
     lifecycle_revision: int = 0
     status_message: str = ""
+    parked: bool = False
+    parking: bool = False
+    idle_since: float | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,14 @@ class LifecycleClaim:
 class UnloadGroup:
     binding: PaneBinding
     deck_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ParkGroup:
+    binding: PaneBinding
+    deck_ids: tuple[str, ...]
+    token: str
+    revision: int
 
 
 @dataclass(frozen=True)

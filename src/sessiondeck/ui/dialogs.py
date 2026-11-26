@@ -122,6 +122,21 @@ class UnloadScreen(ModalScreen[bool]):
         self.dismiss(event.button.id == "unload")
 
 
+class ParkScreen(ModalScreen[bool]):
+    def __init__(self, count: int):
+        super().__init__()
+        self.count = count
+
+    def compose(self) -> ComposeResult:
+        with Grid(id="dialog"):
+            yield Label(f"Park {self.count} session(s)? Their runtime will stop and can be resumed later.")
+            yield Button("Park", id="park", variant="warning")
+            yield Button("Cancel", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed):
+        self.dismiss(event.button.id == "park")
+
+
 class ContinueSessionScreen(ModalScreen[str | None]):
     def __init__(self, sessions):
         super().__init__()

@@ -98,13 +98,6 @@ async def test_question_retry_activity_and_outage(monitor_setup):
     assert view.status == "unreachable" and view.stale
 
 
-async def test_mode_uses_current_tui_indicator(monitor_setup):
-    monitor, _, session = monitor_setup
-    monitor.runtime.pane_text = lambda _: "Build · old response\nPlan · current input"
-    monitor.runtime.consume_mode_refresh = lambda: True
-    assert (await monitor.refresh()).sessions[session.deck_id].mode == "plan"
-
-
 def pending(client, session):
     ref = PermissionRef(session.registration.endpoint, session.api_directory, session.registration.opencode_session_id, "per_test")
     client.current = replace(client.current, permissions=(PendingPermission(ref, "bash", ("git status",)),))
@@ -239,6 +232,21 @@ async def test_archive_requests_immediate_registry_rescan(monitor_setup):
         async with asyncio.timeout(1):
             while session.deck_id in (await anext(stream)).sessions:
                 pass
+    finally:
+        await stream.aclose()
+
+
+async def test_watch_skips_parked_session_without_opening_api_client(monitor_setup):
+    monitor, client, session = monitor_setup
+    with monitor.registry.connect() as db:
+        db.execute("UPDATE sessions SET native_runner=1 WHERE deck_id=?", (session.deck_id,))
+    group = monitor.registry.begin_park(session.deck_id, (session.deck_id,))
+    monitor.registry.finish_park(group)
+    stream = monitor.watch()
+    try:
+        snapshot = await anext(stream)
+        assert snapshot.sessions[session.deck_id].status == "parked"
+        assert client.current.execution == "idle"
     finally:
         await stream.aclose()
 

@@ -12,7 +12,7 @@ class RecoveryCoordinator:
             return ()
         restored = []
         for session in self.registry.list(include_archived=True):
-            if not session.native_runner or not session.restore_on_start:
+            if not session.native_runner or not session.restore_on_start or session.parked or session.parking:
                 continue
             try:
                 self.runtime.inspect(session.binding.pane_id, session.binding.generation)
