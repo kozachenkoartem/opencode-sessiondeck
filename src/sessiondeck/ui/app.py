@@ -10,11 +10,11 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, DataTable, Footer, Header, Label, Static
 
-from ..models import DashboardSnapshot, DeckError
+from ..models import DashboardSnapshot, DeckError, SessionView
 from ..monitor import Monitor
 from ..runner import start_session
 from ..history import list_sessions
-from .dialogs import ContinueSessionScreen, CreateSessionScreen, DirectoryScreen, UnloadScreen
+from .dialogs import ContinueSessionScreen, CreateSessionScreen, DirectoryScreen, ParkScreen, UnloadScreen
 
 
 def plain(value) -> str:
@@ -27,6 +27,11 @@ def short_path(value) -> str:
         return "~" if path == home else "~/" + str(path.relative_to(home))
     except ValueError:
         return str(path)
+
+
+def table_title(value: str) -> str:
+    limit = 70
+    return value if len(value) <= limit else value[:limit - 3] + "..."
 
 
 def age(timestamp: float) -> str:
@@ -59,8 +64,8 @@ class SessionDeckApp(App):
                 ("3", "workspace('all')", "All"), ("escape", "back", "Back"),
                 ("backspace", "back", "Back"), ("a", "approve", "Allow once"),
                 ("d", "deny", "Deny"), ("n", "next_request", "Next request"), ("r", "refresh_data", "Refresh"),
-                 ("h", "toggle_completed", "Completed"), ("c", "clear_completed", "Clear ended"),
-                ("N", "new_session", "New"), ("C", "continue_session", "Continue"), ("X", "unload_session", "Unload"), ("R", "retry_recovery", "Retry recovery"), ("g", "toggle_grouping", "Grouped")]
+                ("h", "toggle_completed", "Completed"), ("H", "toggle_archive", "Archive"), ("c", "clear_completed", "Clear ended"),
+                ("p", "park_session", "Park"), ("N", "new_session", "New"), ("C", "continue_session", "Continue"), ("X", "unload_session", "Unload"), ("R", "retry_recovery", "Retry recovery"), ("g", "toggle_grouping", "Grouped")]
 
     def __init__(self, registry, monitor, runtime):
         super().__init__()
@@ -77,6 +82,7 @@ class SessionDeckApp(App):
         self.busy_cleaning = False
         self.continue_directory = None
         self.show_completed = False
+        self.archive_mode = False
         self.group_by_directory = False
         self.columns_mode = None
 
@@ -102,6 +108,11 @@ class SessionDeckApp(App):
         self.follow_sessions()
         self.recover_sessions()
         self.set_interval(1, self.recover_sessions)
+        self.set_interval(300, self.maintain_parking)
+
+    @work(group="parking", exit_on_error=False)
+    async def maintain_parking(self):
+        await self.monitor.maintain_parking()
 
     @work(group="recovery", exit_on_error=False)
     async def recover_sessions(self):
@@ -119,6 +130,10 @@ class SessionDeckApp(App):
     @work(group="monitor", exclusive=True, exit_on_error=False)
     async def follow_sessions(self):
         try:
+            if self.archive_mode:
+                self.snapshot = DashboardSnapshot()
+                self.render_rows()
+                return
             async for snapshot in self.monitor.watch(self.workspace):
                 self.snapshot = snapshot
                 self.render_rows()
@@ -135,9 +150,15 @@ class SessionDeckApp(App):
         table = self.query_one(DataTable)
         previous = self.current_key()
         narrow = self.size.width < 80
-        views = [v for v in self.snapshot.sessions.values()
-                 if (self.workspace == "all" or v.session.registration.workspace == self.workspace)
-                 and (self.show_completed or v.status != "stopped")]
+        if self.archive_mode:
+            archived = [session for session in self.registry.list(include_archived=True) if session.archived]
+            views = [SessionView(session, "archived", self.registry.cached_title(session.deck_id), session.last_activity,
+                                 "Runtime was unloaded", stale=True)
+                     for session in sorted(archived, key=lambda session: session.last_activity, reverse=True)[:20]]
+        else:
+            views = [v for v in self.snapshot.sessions.values()
+                     if (self.workspace == "all" or v.session.registration.workspace == self.workspace)
+                     and (self.show_completed or v.status != "stopped")]
         if self.directory_key is not None and not any(
                 (view.session.registration.workspace, view.session.registration.directory) == self.directory_key for view in views):
             self.directory_key = None
@@ -148,7 +169,7 @@ class SessionDeckApp(App):
             if self.directory_key is None and self.group_by_directory:
                 table.add_columns(*(["Project", "Attention"] if narrow else ["Workspace", "Project directory", "Sessions", "Attention"]))
             else:
-                table.add_columns(*(["State · Session"] if narrow else ["Status", "Mode", "Update", "Session", "Directory", "Activity"]))
+                table.add_columns(*(["State · Session"] if narrow else ["Status", "Session", "Directory", "Activity", "Update"]))
         self.row_projects, self.row_sessions = {}, {}
         if self.directory_key is None and self.group_by_directory:
             groups = {}
@@ -170,11 +191,13 @@ class SessionDeckApp(App):
                 key = view.session.deck_id
                 self.row_sessions[key] = view
                 update = plain(view.session.status_message)
-                values = [plain(f"{view.status} · {view.title}")] if narrow else [view.status, view.mode, update, plain(view.title), short_path(view.session.registration.directory), age(view.last_activity)]
+                values = [plain(f"{view.status} · {view.title}")] if narrow else [view.status, plain(table_title(view.title)), short_path(view.session.registration.directory), age(view.last_activity), update]
                 table.add_row(*(Text(v) for v in values), key=key)
             breadcrumb = (f"{self.directory_key[0]} / {short_path(self.directory_key[1])}" if self.directory_key is not None
                           else f"{self.workspace} / flat")
-        if self.show_completed:
+        if self.archive_mode:
+            breadcrumb = "archive · latest 20"
+        elif self.show_completed:
             breadcrumb += " · completed shown"
         self.query_one("#breadcrumb", Label).update(Text(breadcrumb))
         keys = [row.key.value for row in table.ordered_rows]
@@ -218,8 +241,17 @@ class SessionDeckApp(App):
             self.directory_key = self.row_projects[key]
             self.render_rows()
         elif key in self.row_sessions:
-            if self.row_sessions[key].status == "stopped":
+            view = self.row_sessions[key]
+            if view.status == "stopped":
                 self.notify("This session has finished. Press c to archive completed entries.")
+            elif view.status == "archived":
+                self.busy_attaching = True
+                self.continue_session(view.session.registration.opencode_session_id,
+                                      view.session.registration.directory, view.session.registration.workspace)
+            elif view.status == "parked":
+                self.busy_attaching = True
+                self.continue_session(view.session.registration.opencode_session_id,
+                                      view.session.registration.directory, view.session.registration.workspace)
             elif self.busy_attaching:
                 self.notify("An attachment is already pending; you can keep browsing")
             else:
@@ -350,6 +382,22 @@ class SessionDeckApp(App):
         members = self.registry.binding_members(view.session.deck_id)
         self.push_screen(UnloadScreen(len(members)), lambda confirmed: self._unload_confirmed(view.session.deck_id, members) if confirmed else None)
 
+    def action_park_session(self):
+        view = self.row_sessions.get(self.current_key())
+        if not view or not view.session.native_runner or view.status in {"parked", "parking"}:
+            self.notify("Select an active native session to park", severity="error", timeout=10)
+            return
+        members = self.registry.binding_members(view.session.deck_id)
+        self.push_screen(ParkScreen(len(members)), lambda confirmed: self.park_session(view.session.deck_id) if confirmed else None)
+
+    @work(group="park", exit_on_error=False)
+    async def park_session(self, deck_id):
+        try:
+            count = await self.monitor.park(deck_id)
+            self.notify(f"Parked {count} session(s)")
+        except DeckError as exc:
+            self.notify(plain(str(exc)), severity="error", timeout=10)
+
     def _unload_confirmed(self, deck_id, members):
         self.unload_session(deck_id, members)
 
@@ -366,6 +414,12 @@ class SessionDeckApp(App):
 
     def action_toggle_completed(self):
         self.show_completed = not self.show_completed
+        self.render_rows()
+
+    def action_toggle_archive(self):
+        self.archive_mode = not self.archive_mode
+        self.directory_key = None
+        self.follow_sessions()
         self.render_rows()
 
     def action_toggle_grouping(self):

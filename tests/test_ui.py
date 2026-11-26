@@ -6,7 +6,7 @@ from textual.widgets import DataTable, Static
 from textual import events
 
 from sessiondeck.models import DashboardSnapshot, DecisionResult, SessionView
-from sessiondeck.ui.app import SessionDeckApp, plain, short_path
+from sessiondeck.ui.app import SessionDeckApp, plain, short_path, table_title
 from tests.test_monitor import monitor_setup, pending
 from tests.test_registry import binding
 
@@ -33,6 +33,11 @@ class StaticMonitor:
 def test_short_path_uses_home_marker(monkeypatch):
     monkeypatch.setattr("sessiondeck.ui.app.Path.home", lambda: __import__("pathlib").Path("/home/tester"))
     assert short_path("/home/tester/ptaf") == "~/ptaf"
+
+
+def test_table_title_truncates_without_changing_session_title():
+    title = "A" * 100
+    assert table_title(title) == "A" * 67 + "..."
 
 
 async def test_directory_navigation_and_small_terminal(monitor_setup):

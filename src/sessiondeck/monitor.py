@@ -1,7 +1,6 @@
 import asyncio
 import sqlite3
 import time
-import re
 from collections.abc import AsyncIterator
 
 from .models import (
@@ -15,6 +14,7 @@ from .tmux import TmuxRuntime
 REFRESH_INTERVAL = 5
 MAX_BACKOFF = 30
 MIN_REFRESH_SPACING = 1
+PARK_AFTER_SECONDS = 72 * 60 * 60
 
 
 class Monitor:
@@ -26,12 +26,11 @@ class Monitor:
         self.dirty = asyncio.Event()
         self.registry_refresh_requested = False
         self.decision_locks: dict[PermissionRef, asyncio.Lock] = {}
-        self.modes: dict[str, str] = {}
 
     def _client(self, registration):
         return OpenCodeClient(Endpoint(registration.endpoint), auth=self.registry.state.auth(registration.credential_ref))
 
-    async def _refresh_session(self, session: ManagedSession, refresh_mode=False) -> SessionView:
+    async def _refresh_session(self, session: ManagedSession) -> SessionView:
         session = self.registry.get(session.deck_id)
         title = self.registry.cached_title(session.deck_id) or session.registration.title
         activity = session.last_activity
@@ -44,18 +43,8 @@ class Monitor:
                 return SessionView(session, "stopped", title, activity, "Registered pane is no longer live")
             async with self.client_factory(session.registration) as client:
                 current = await client.snapshot(session.api_directory, session.registration.opencode_session_id)
-            mode = self.modes.get(session.deck_id, current.conversation.agent)
-            if refresh_mode:
-                pane_text = await asyncio.to_thread(self.runtime.pane_text, session.binding.pane_id)
-                matches = re.findall(r"(?:Plan|Build)\s*[·.]", pane_text)
-                mode = matches[-1].split()[0].lower() if matches else current.conversation.agent
-                self.modes[session.deck_id] = mode
             title = current.conversation.title or title
             activity = current.conversation.updated_ms / 1000
-            try:
-                await asyncio.to_thread(self.registry.cache, session.deck_id, title, activity)
-            except sqlite3.Error:
-                pass
             if current.permissions:
                 status, detail = "needs approval", current.permissions[0].action
             elif current.questions:
@@ -67,19 +56,26 @@ class Monitor:
                 status, detail = "working", "Agent is working"
             else:
                 status, detail = "idle", "Ready for a message"
+            try:
+                await asyncio.to_thread(self.registry.record_observation, session.deck_id, status, activity, title)
+            except sqlite3.Error:
+                pass
             if launch and launch["state"] == "tui_lost":
                 detail = "TUI disconnected — Enter to recover. " + detail
             return SessionView(session, status, title, activity, detail, permissions=current.permissions,
-                               questions=current.questions, mode=mode)
+                               questions=current.questions)
         except DeckError as exc:
+            try:
+                await asyncio.to_thread(self.registry.record_observation, session.deck_id, "unreachable", activity, title)
+            except sqlite3.Error:
+                pass
             if exc.code in {"pane_missing", "stale_runtime", "session_missing"}:
                 return SessionView(session, "stopped", title, activity, str(exc))
             return SessionView(session, "unreachable", title, activity, str(exc), stale=True)
 
     async def refresh(self) -> DashboardSnapshot:
         sessions = self.registry.list()
-        refresh_mode = await asyncio.to_thread(self.runtime.consume_mode_refresh)
-        views = await asyncio.gather(*(self._refresh_session(session, refresh_mode) for session in sessions))
+        views = await asyncio.gather(*(self._refresh_session(session) for session in sessions))
         self.snapshot = DashboardSnapshot({view.session.deck_id: view for view in views})
         return self.snapshot
 
@@ -99,6 +95,37 @@ class Monitor:
                 archived += 1
         self.request_registry_refresh()
         return archived
+
+    async def park(self, deck_id: str) -> int:
+        members = await asyncio.to_thread(self.registry.binding_members, deck_id)
+        views = await asyncio.gather(*(self._refresh_session(self.registry.get(member)) for member in members))
+        if not all(view.status == "idle" for view in views):
+            raise DeckError("not_idle", "Only idle sessions can be parked", 4)
+        group = await asyncio.to_thread(self.registry.begin_park, deck_id, members)
+        try:
+            await asyncio.to_thread(self.runtime.close_agent_binding, group.binding)
+        except DeckError:
+            await asyncio.to_thread(self.registry.abort_park, group)
+            self.request_registry_refresh()
+            raise
+        await asyncio.to_thread(self.registry.finish_park, group)
+        self.request_registry_refresh()
+        return len(group.deck_ids)
+
+    async def maintain_parking(self):
+        cutoff = time.time() - PARK_AFTER_SECONDS
+        handled = set()
+        for candidate in self.registry.parking_candidates(cutoff):
+            members = await asyncio.to_thread(self.registry.binding_members, candidate.deck_id)
+            key = tuple(sorted(members))
+            if key in handled:
+                continue
+            handled.add(key)
+            views = await asyncio.gather(*(self._refresh_session(self.registry.get(member)) for member in members))
+            current = [self.registry.get(member) for member in members]
+            if all(view.status == "idle" and session.idle_since is not None and session.idle_since <= cutoff
+                   for view, session in zip(views, current, strict=True)):
+                await self.park(candidate.deck_id)
 
     async def _stream(self, registration, directory):
         backoff = 1
@@ -122,7 +149,6 @@ class Monitor:
             deck_id: view for deck_id, view in self.snapshot.sessions.items()
             if workspace == "all" or view.session.registration.workspace == workspace
         }
-        mode_refreshes = set()
         queue_waiter = asyncio.create_task(updates.get())
         dirty_waiter = asyncio.create_task(self.dirty.wait())
         next_scan = 0
@@ -131,9 +157,7 @@ class Monitor:
             while True:
                 wake.clear()
                 started = time.monotonic()
-                refresh_mode = session.deck_id in mode_refreshes
-                mode_refreshes.discard(session.deck_id)
-                view = await self._refresh_session(session, refresh_mode)
+                view = await self._refresh_session(session)
                 await updates.put((session.deck_id, token, view))
                 await asyncio.sleep(max(0, MIN_REFRESH_SPACING - (time.monotonic() - started)))
                 try:
@@ -149,7 +173,8 @@ class Monitor:
                         session.deck_id: session for session in self.registry.list()
                         if workspace == "all" or session.registration.workspace == workspace
                     }
-                    groups = {(s.registration.endpoint, s.api_directory): s.registration for s in sessions.values()}
+                    active = {key: session for key, session in sessions.items() if not session.parked and not session.parking}
+                    groups = {(s.registration.endpoint, s.api_directory): s.registration for s in active.values()}
                     cancelled = []
                     for key in list(streams):
                         if key not in groups or stream_credentials[key] != groups[key].credential_ref:
@@ -161,10 +186,15 @@ class Monitor:
                     for key in list(workers):
                         session = sessions.get(key)
                         signature = (session.registration, session.api_directory, session.binding) if session else None
-                        if signature != workers[key][1] or workers[key][3].done():
+                        if signature != workers[key][1] or session.parked or session.parking or workers[key][3].done():
                             cancelled.append(workers.pop(key)[3])
                             values.pop(key, None)
                     for session in sessions.values():
+                        if session.parked or session.parking:
+                            status = "parked" if session.parked else "parking"
+                            values[session.deck_id] = SessionView(session, status, self.registry.cached_title(session.deck_id),
+                                                                  session.last_activity, "Runtime is stopped", stale=True)
+                            continue
                         if session.deck_id not in workers:
                             token, wake = object(), asyncio.Event()
                             signature = (session.registration, session.api_directory, session.binding)
@@ -177,10 +207,6 @@ class Monitor:
                     next_scan = now + REFRESH_INTERVAL
                     self.snapshot = DashboardSnapshot(dict(values))
                     yield self.snapshot
-                if await asyncio.to_thread(self.runtime.consume_mode_refresh):
-                    mode_refreshes.update(workers)
-                    for _, _, wake, _ in workers.values():
-                        wake.set()
                 done, _ = await asyncio.wait((queue_waiter, dirty_waiter), timeout=max(0, next_scan - time.monotonic()),
                                               return_when=asyncio.FIRST_COMPLETED)
                 if queue_waiter in done:

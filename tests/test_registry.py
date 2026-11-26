@@ -96,6 +96,21 @@ def test_coalescing_restart_request(registry):
     assert not registry.consume_tui_restart(launch["id"])
 
 
+def test_parking_tracks_idle_duration_and_transition(registry, tmp_path):
+    session = registry.register(*binding(tmp_path), native_runner=True)
+    registry.record_observation(session.deck_id, "idle", 2.0, "Idle")
+    idle = registry.get(session.deck_id)
+    assert idle.idle_since is not None
+    registry.record_observation(session.deck_id, "working", 3.0, "Working")
+    assert registry.get(session.deck_id).idle_since is None
+    group = registry.begin_park(session.deck_id, (session.deck_id,))
+    parking = registry.get(session.deck_id)
+    assert parking.parking and not parking.parked and not parking.restore_on_start
+    registry.finish_park(group)
+    parked = registry.get(session.deck_id)
+    assert parked.parked and not parked.parking
+
+
 def test_obsolete_binding_releases_endpoint_without_removing_history(registry, tmp_path):
     reg, verified = binding(tmp_path)
     old = registry.register(reg, verified)

@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from .models import DeckError, LifecycleClaim, ManagedSession, PaneBinding, Registration, UnloadGroup, VerifiedBinding
+from .models import DeckError, LifecycleClaim, ManagedSession, PaneBinding, ParkGroup, Registration, UnloadGroup, VerifiedBinding
 from .opencode import normalize_endpoint
 from .state import State
 
@@ -17,7 +17,7 @@ class Registry:
         self.path = state.root / "registry.sqlite3"
         with self.connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4}:
+            if version not in {0, 1, 2, 3, 4, 5}:
                 raise DeckError("unsupported_schema", "Unsupported SessionDeck registry schema")
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
@@ -33,7 +33,8 @@ class Registry:
                     native_runner INTEGER NOT NULL DEFAULT 1,
                     restore_on_start INTEGER NOT NULL DEFAULT 1,
                     lifecycle_revision INTEGER NOT NULL DEFAULT 0
-                    ,status_message TEXT NOT NULL DEFAULT ''
+                    ,status_message TEXT NOT NULL DEFAULT '', parked INTEGER NOT NULL DEFAULT 0,
+                    parking INTEGER NOT NULL DEFAULT 0, idle_since REAL, parking_token TEXT
                 );
                 CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS lifecycle_claims (deck_id TEXT PRIMARY KEY, token TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -66,6 +67,13 @@ class Registry:
                 if "status_message" not in columns:
                     db.execute("ALTER TABLE sessions ADD COLUMN status_message TEXT NOT NULL DEFAULT ''")
                 db.execute("PRAGMA user_version=4")
+            if version < 5:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
+                for name, definition in (("parked", "INTEGER NOT NULL DEFAULT 0"), ("parking", "INTEGER NOT NULL DEFAULT 0"),
+                                         ("idle_since", "REAL"), ("parking_token", "TEXT")):
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
+                db.execute("PRAGMA user_version=5")
         self.path.chmod(0o600)
 
     @contextmanager
@@ -84,11 +92,49 @@ class Registry:
         return ManagedSession(row["deck_id"], Registration(**json.loads(row["registration"])),
                                row["api_directory"], PaneBinding(**json.loads(row["binding"])),
                                bool(row["archived"]), bool(row["retired"]), row["created_at"], row["last_activity"],
-                                bool(row["native_runner"]), bool(row["restore_on_start"]), row["lifecycle_revision"], row["status_message"])
+                               bool(row["native_runner"]), bool(row["restore_on_start"]), row["lifecycle_revision"], row["status_message"],
+                               bool(row["parked"]), bool(row["parking"]), row["idle_since"])
 
     def set_status_message(self, deck_id: str, text: str):
         with self.connect() as db:
             db.execute("UPDATE sessions SET status_message=? WHERE deck_id=?", (text, deck_id))
+
+    def record_observation(self, deck_id: str, status: str, activity: float, title: str):
+        with self.connect() as db:
+            idle_since = "COALESCE(idle_since, ?)" if status == "idle" else "NULL"
+            db.execute(f"UPDATE sessions SET cached_title=?,last_activity=?,idle_since={idle_since} WHERE deck_id=?",
+                       (title, activity, time.time(), deck_id) if status == "idle" else (title, activity, deck_id))
+
+    def begin_park(self, deck_id: str, expected_members: tuple[str, ...]) -> ParkGroup:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM sessions WHERE deck_id=? AND retired=0", (deck_id,)).fetchone()
+            if not row or not row["native_runner"]:
+                raise DeckError("not_parkable", "Session cannot be parked", 4)
+            if row["parked"] or row["parking"]:
+                raise DeckError("already_parked", "Session is already parked or parking", 4)
+            key = (row["socket"], row["generation"], row["pane_id"])
+            members = tuple(item[0] for item in db.execute("SELECT deck_id FROM sessions WHERE retired=0 AND socket=? AND generation=? AND pane_id=? ORDER BY deck_id", key))
+            if tuple(sorted(expected_members)) != members:
+                raise DeckError("membership_changed", "Session membership changed", 4)
+            token, revision = str(uuid.uuid4()), row["lifecycle_revision"] + 1
+            for member in members:
+                db.execute("UPDATE sessions SET parking=1,parked=0,parking_token=?,restore_on_start=0,lifecycle_revision=? WHERE deck_id=?", (token, revision, member))
+                db.execute("DELETE FROM lifecycle_claims WHERE deck_id=?", (member,))
+            return ParkGroup(PaneBinding(**json.loads(row["binding"])), members, token, revision)
+
+    def finish_park(self, group: ParkGroup):
+        with self.connect() as db:
+            db.execute("UPDATE sessions SET parking=0,parked=1,parking_token=NULL WHERE parking_token=? AND lifecycle_revision=?", (group.token, group.revision))
+
+    def abort_park(self, group: ParkGroup):
+        with self.connect() as db:
+            db.execute("UPDATE sessions SET parking=0,restore_on_start=1,parking_token=NULL WHERE parking_token=? AND lifecycle_revision=?", (group.token, group.revision))
+
+    def parking_candidates(self, cutoff: float) -> list[ManagedSession]:
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM sessions WHERE retired=0 AND archived=0 AND native_runner=1 AND parked=0 AND parking=0 AND idle_since IS NOT NULL AND idle_since<=?", (cutoff,)).fetchall()
+            return [self.decode(row) for row in rows]
 
     def register(self, registration: Registration, verified_binding: VerifiedBinding, *, native_runner=False, rebind_deck_id=None,
                  obsolete_bindings: dict[str, PaneBinding] | None = None) -> ManagedSession:
@@ -133,7 +179,7 @@ class Registry:
                 if not target or (target["workspace"], target["directory"], target["session_id"]) != (registration.workspace, directory, conversation.id):
                     raise DeckError("binding_mismatch", "Cannot rebind another conversation", 4)
                 db.execute("""UPDATE sessions SET endpoint=?,socket=?,generation=?,pane_id=?,registration=?,binding=?,api_directory=?,
-                    archived=0,native_runner=?,cached_title=?,last_activity=? WHERE deck_id=?""", (
+                    archived=0,parked=0,parking=0,idle_since=NULL,parking_token=NULL,native_runner=?,cached_title=?,last_activity=? WHERE deck_id=?""", (
                     endpoint, pane.socket_path, pane.generation, pane.pane_id, json.dumps(asdict(registration)), json.dumps(asdict(pane)),
                     conversation.directory, native_runner, conversation.title or registration.title, conversation.updated_ms / 1000, rebind_deck_id))
                 return self.decode(db.execute("SELECT * FROM sessions WHERE deck_id=?", (rebind_deck_id,)).fetchone())
@@ -186,6 +232,8 @@ class Registry:
             row = db.execute("SELECT * FROM sessions WHERE deck_id=?", (deck_id,)).fetchone()
             if not row or row["retired"]:
                 raise DeckError("not_found", "Unknown SessionDeck ID", 2)
+            if row["parking"]:
+                raise DeckError("parking_in_progress", "Session runtime is still stopping", 4)
             revision = row["lifecycle_revision"]
             if manual_resume and not row["restore_on_start"]:
                 revision += 1
