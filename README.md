@@ -4,12 +4,14 @@ SSH-friendly terminal dashboard for monitoring and switching between OpenCode
 sessions running in tmux.
 
 - One place for your running agents, organized by workspace and directory.
-- See working, idle, waiting, pending approval, stopped, and unreachable states.
+- See working, idle, waiting, pending approval, parked, stopped, and unreachable states.
 - Approve once or deny a tool request directly from the dashboard.
 - Keep the real OpenCode TUI for prompts, questions, and editing.
 - Disconnect and reconnect over SSH without stopping the agents.
 - Completed sessions disappear from the active view; their records can be
   inspected and cleared without deleting OpenCode history.
+- Park inactive work to release its tmux/OpenCode runtime without losing the
+  task or conversation; resume it explicitly when needed.
 
 ## Requirements
 
@@ -79,6 +81,35 @@ is not managed, its pane is stopped, or its backend is unavailable. Event
 handlers should treat that result as a notification to the user rather than
 attempting to create or resume a session automatically.
 
+### Session Status Updates
+
+An agent can publish a concise status for its current SessionDeck pane. The
+dashboard shows it in the `Update` column.
+
+```sh
+sessiondeck api v1 status --text "Running focused unit tests"
+```
+
+Run this command only inside a SessionDeck-managed tmux pane. Status text is
+limited to 160 characters and cannot target another session.
+
+## Parking And Archive
+
+`p` parks the selected idle native session after confirmation. Its tmux/OpenCode
+runtime is stopped, but the task remains visible in its original `Work` or
+`Personal` workspace as `parked`; selecting it resumes the saved OpenCode
+conversation. Parked sessions have no dashboard worker, OpenCode polling, or
+event stream.
+
+SessionDeck also checks every five minutes for native sessions that have been
+idle for at least 72 hours. It validates that every conversation sharing their
+runtime is still idle before parking the group. Active, waiting, approval-pending,
+retrying, and unreachable sessions are never automatically parked.
+
+`X` unloads a session into the archive. Press `H` to view the 20 most recently
+active archived records across workspaces; selecting one explicitly restores its
+saved OpenCode conversation in its original workspace.
+
 ## Navigation
 
 | Key | Action |
@@ -88,13 +119,15 @@ attempting to create or resume a session automatically.
 | `Escape` / `Backspace` | Back to directories |
 | `a` / `d` | Allow the displayed permission once / deny it |
 | `n` | Show the next pending permission |
-| `r` | Refresh |
+| `r` | Refresh the current workspace |
 | `R` | Retry automatic recovery |
 | `N` | Create a named session; browse a directory from the project list |
 | `C` | Continue a saved OpenCode session in the selected directory |
-| `X` | Unload a completed task without deleting its OpenCode history |
+| `p` | Park the selected idle session and stop its runtime |
+| `X` | Unload a session into the archive without deleting its OpenCode history |
 | `g` | Toggle grouped and flat session lists |
 | `h` | Show/hide completed sessions |
+| `H` | Show/hide the separate archive view (20 latest records) |
 | `c` | Archive completed records in the current workspace/directory view |
 | `Ctrl+Space` | Agent → dashboard; dashboard → detach |
 | `Ctrl+Q` | Detach the current terminal |
